@@ -644,6 +644,15 @@ protected:
     struct pal_device* hapticsDevice;
     uint8_t* hapticBuffer;
     size_t hapticsBufSize;
+#ifdef USE_RICHTAP_HAPTICS
+    int hapticsSocketFd;
+    bool useRichtapHaptics_;
+    int32_t hapticHistory_[3];
+    int32_t hapticQuantErr_;
+    bool connectHapticsSocket();
+    void closeHapticsSocket();
+    void writeRichtapHaptics(uint8_t* data, uint8_t channels, uint32_t frameCount);
+#endif
 
     int FillHalFnPtrs();
     friend class AudioDevice;

@@ -43,6 +43,15 @@
 #include <utils/Trace.h>
 #include <cutils/properties.h>
 #include <inttypes.h>
+#ifdef USE_RICHTAP_HAPTICS
+#include <algorithm>
+#include <cstddef>
+#include <cstdlib>
+#include <errno.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#endif
+#include <unistd.h>
 
 #include <chrono>
 #include <thread>
@@ -2445,6 +2454,11 @@ int StreamOutPrimary::Standby() {
                 AHAL_ERR("failed to stop haptics stream.");
             }
         }
+#ifdef USE_RICHTAP_HAPTICS
+        if (usecase_ == USECASE_AUDIO_PLAYBACK_WITH_HAPTICS && useRichtapHaptics_) {
+            closeHapticsSocket();
+        }
+#endif
      }
 
     stream_started_ = false;
@@ -2458,18 +2472,20 @@ int StreamOutPrimary::Standby() {
     if (pal_stream_handle_) {
         ret = pal_stream_close(pal_stream_handle_);
         pal_stream_handle_ = NULL;
-        if (usecase_ == USECASE_AUDIO_PLAYBACK_WITH_HAPTICS && pal_haptics_stream_handle) {
-            ret = pal_stream_close(pal_haptics_stream_handle);
-            pal_haptics_stream_handle = NULL;
+        if (usecase_ == USECASE_AUDIO_PLAYBACK_WITH_HAPTICS) {
+            if (pal_haptics_stream_handle) {
+                ret = pal_stream_close(pal_haptics_stream_handle);
+                pal_haptics_stream_handle = NULL;
+                if (hapticsDevice) {
+                    free(hapticsDevice);
+                    hapticsDevice = NULL;
+                }
+            }
             if (hapticBuffer) {
-                free (hapticBuffer);
+                free(hapticBuffer);
                 hapticBuffer = NULL;
             }
             hapticsBufSize = 0;
-            if (hapticsDevice) {
-                free(hapticsDevice);
-                hapticsDevice = NULL;
-            }
         }
     }
     if (karaoke) {
@@ -3363,29 +3379,37 @@ int StreamOutPrimary::Open() {
         hapticsStreamAttributes.out_media_config.aud_fmt_id = PAL_AUDIO_FMT_PCM_S16_LE;
         hapticsStreamAttributes.out_media_config.ch_info = ch_info;
 
-        if (!hapticsDevice) {
-            hapticsDevice = (struct pal_device*) calloc(1, sizeof(struct pal_device));
-        }
+#ifdef USE_RICHTAP_HAPTICS
+        useRichtapHaptics_ = property_get_bool("vendor.audio.haptics.richtap", false);
+        if (useRichtapHaptics_) {
+            connectHapticsSocket();
+        } else
+#endif
+        {
+            if (!hapticsDevice) {
+                hapticsDevice = (struct pal_device*) calloc(1, sizeof(struct pal_device));
+            }
 
-        if (hapticsDevice) {
-            hapticsDevice->id = PAL_DEVICE_OUT_HAPTICS_DEVICE;
-            hapticsDevice->config.sample_rate = DEFAULT_OUTPUT_SAMPLING_RATE;
-            hapticsDevice->config.bit_width = CODEC_BACKEND_DEFAULT_BIT_WIDTH;
-            hapticsDevice->config.ch_info = ch_info;
-            hapticsDevice->config.aud_fmt_id = PAL_AUDIO_FMT_PCM_S16_LE;
+            if (hapticsDevice) {
+                hapticsDevice->id = PAL_DEVICE_OUT_HAPTICS_DEVICE;
+                hapticsDevice->config.sample_rate = DEFAULT_OUTPUT_SAMPLING_RATE;
+                hapticsDevice->config.bit_width = CODEC_BACKEND_DEFAULT_BIT_WIDTH;
+                hapticsDevice->config.ch_info = ch_info;
+                hapticsDevice->config.aud_fmt_id = PAL_AUDIO_FMT_PCM_S16_LE;
 
-            ret = pal_stream_open (&hapticsStreamAttributes,
-                                   1,
-                                   hapticsDevice,
-                                   0,
-                                   NULL,
-                                   &pal_callback,
-                                   (uint64_t)this,
-                                   &pal_haptics_stream_handle);
-            if (ret)
-                AHAL_ERR("Pal Haptics Stream Open Error (%x)", ret);
-        } else {
-            AHAL_ERR("Failed to allocate memory for hapticsDevice");
+                ret = pal_stream_open (&hapticsStreamAttributes,
+                                       1,
+                                       hapticsDevice,
+                                       0,
+                                       NULL,
+                                       &pal_callback,
+                                       (uint64_t)this,
+                                       &pal_haptics_stream_handle);
+                if (ret)
+                    AHAL_ERR("Pal Haptics Stream Open Error (%x)", ret);
+            } else {
+                AHAL_ERR("Failed to allocate memory for hapticsDevice");
+            }
         }
     }
     if (karaoke) {
@@ -3478,7 +3502,11 @@ int StreamOutPrimary::Open() {
         AHAL_ERR("Pal Stream set buffer size Error  (%x)", ret);
     }
     if (usecase_ == USECASE_AUDIO_PLAYBACK_WITH_HAPTICS &&
-        pal_haptics_stream_handle) {
+        (pal_haptics_stream_handle
+#ifdef USE_RICHTAP_HAPTICS
+         || useRichtapHaptics_
+#endif
+        )) {
         outBufSize = LOW_LATENCY_PLAYBACK_PERIOD_SIZE * audio_bytes_per_frame(
                     hapticsStreamAttributes.out_media_config.ch_info.channels,
                     config_.format);
@@ -3486,12 +3514,14 @@ int StreamOutPrimary::Open() {
 
         fragment_size_ += outBufSize;
         AHAL_DBG("fragment_size_ %d fragments_ %d", fragment_size_, fragments_);
-        outBufCfg.buf_size = outBufSize;
-        outBufCfg.buf_count = fragments_;
+        if (pal_haptics_stream_handle) {
+            outBufCfg.buf_size = outBufSize;
+            outBufCfg.buf_count = fragments_;
 
-        ret = pal_stream_set_buffer_size(pal_haptics_stream_handle, NULL, &outBufCfg);
-        if (ret) {
-            AHAL_ERR("Pal Stream set buffer size Error  (%x)", ret);
+            ret = pal_stream_set_buffer_size(pal_haptics_stream_handle, NULL, &outBufCfg);
+            if (ret) {
+                AHAL_ERR("Pal Stream set buffer size Error  (%x)", ret);
+            }
         }
     }
 
@@ -3594,6 +3624,124 @@ int StreamOutPrimary::GetOutputUseCase(audio_output_flags_t halStreamFlags)
     return usecase;
 }
 
+#ifdef USE_RICHTAP_HAPTICS
+bool StreamOutPrimary::connectHapticsSocket()
+{
+    if (hapticsSocketFd >= 0) {
+        return true;
+    }
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return false;
+    }
+
+    static constexpr char kSocketName[] = "vendor_qti_vibrator_haptics";
+    struct sockaddr_un addr {};
+    static_assert(sizeof(kSocketName) <= sizeof(addr.sun_path),
+                  "Socket name exceeds sockaddr_un::sun_path");
+    addr.sun_family = AF_UNIX;
+    addr.sun_path[0] = '\0';
+    memcpy(addr.sun_path + 1, kSocketName, sizeof(kSocketName) - 1);
+    socklen_t addrlen = offsetof(struct sockaddr_un, sun_path) + 1 + (sizeof(kSocketName) - 1);
+
+    if (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), addrlen) < 0) {
+        close(fd);
+        return false;
+    }
+
+    hapticsSocketFd = fd;
+    AHAL_INFO("Connected to RichTap haptics vibrator socket");
+    return true;
+}
+
+void StreamOutPrimary::closeHapticsSocket()
+{
+    if (hapticsSocketFd >= 0) {
+        close(hapticsSocketFd);
+        hapticsSocketFd = -1;
+    }
+    memset(hapticHistory_, 0, sizeof(hapticHistory_));
+    hapticQuantErr_ = 0;
+}
+
+void StreamOutPrimary::writeRichtapHaptics(uint8_t* data, uint8_t channels, uint32_t frameCount)
+{
+    static constexpr uint32_t kRichtapSampleRateHz = 24000;
+
+    if (!data || channels == 0) {
+        return;
+    }
+
+    const uint32_t decimation = std::max<uint32_t>(1, config_.sample_rate / kRichtapSampleRateHz);
+    const uint32_t outCount = frameCount / decimation;
+    if (outCount == 0 || !connectHapticsSocket()) {
+        return;
+    }
+
+    const int16_t* samples = reinterpret_cast<const int16_t*>(data);
+    auto monoAt = [&](uint32_t idx) -> int32_t {
+        const uint32_t clamped = std::min<uint32_t>(idx, frameCount - 1);
+        int32_t sum = 0;
+        for (uint8_t ch = 0; ch < channels; ++ch) {
+            sum += samples[clamped * channels + ch];
+        }
+        return sum / channels;
+    };
+    auto quantizeS8 = [&](int32_t sample) -> uint8_t {
+        /* 1st-order error feedback preserves sub-LSB tactile resolution without extra gain */
+        const int32_t shaped = std::clamp<int32_t>(sample + hapticQuantErr_, -32768, 32767);
+        const int32_t q = std::clamp<int32_t>((shaped + (shaped >= 0 ? 127 : -127)) / 256,
+                                              -127, 127);
+        hapticQuantErr_ = shaped - q * 256;
+        return static_cast<uint8_t>(static_cast<int8_t>(q));
+    };
+
+    const int32_t nextHistory[3] = {
+        frameCount >= 3 ? monoAt(frameCount - 3)
+                        : hapticHistory_[frameCount >= 2 ? 2 : 1],
+        frameCount >= 2 ? monoAt(frameCount - 2) : hapticHistory_[2],
+        monoAt(frameCount - 1),
+    };
+
+    if (decimation == 2) {
+        /* 7-tap half-band FIR preserves resonance & transients without aliasing or phase shift */
+        int32_t m_m3 = hapticHistory_[0];
+        int32_t m_m1 = hapticHistory_[2];
+        int32_t m_0 = monoAt(0);
+        int32_t m_p1 = monoAt(1);
+        int32_t m_p2 = monoAt(2);
+        for (uint32_t i = 0; i < outCount; ++i) {
+            const uint32_t n = i * 2;
+            const int32_t m_p3 = monoAt(n + 3);
+            const int32_t filtered = (-m_m3 + 9 * m_m1 + 16 * m_0 + 9 * m_p1 - m_p3) / 32;
+            data[i] = quantizeS8(std::clamp<int32_t>(filtered, -32768, 32767));
+            m_m3 = m_m1;
+            m_m1 = m_p1;
+            m_0 = m_p2;
+            m_p1 = m_p3;
+            m_p2 = monoAt(n + 4);
+        }
+    } else {
+        for (uint32_t i = 0; i < outCount; ++i) {
+            int64_t sum = 0;
+            for (uint32_t d = 0; d < decimation; ++d) {
+                sum += monoAt(i * decimation + d);
+            }
+            data[i] = quantizeS8(static_cast<int32_t>(sum / static_cast<int32_t>(decimation)));
+        }
+    }
+    memcpy(hapticHistory_, nextHistory, sizeof(hapticHistory_));
+
+    ssize_t sent = TEMP_FAILURE_RETRY(send(hapticsSocketFd, data, outCount,
+                                           MSG_NOSIGNAL | MSG_DONTWAIT));
+    if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        AHAL_WARN("Haptics socket send failed errno=%d, closing", errno);
+        closeHapticsSocket();
+    }
+}
+#endif
+
 ssize_t StreamOutPrimary::splitAndWriteAudioHapticsStream(const void *buffer, size_t bytes)
 {
      ssize_t ret = 0;
@@ -3649,6 +3797,16 @@ ssize_t StreamOutPrimary::splitAndWriteAudioHapticsStream(const void *buffer, si
          srcIndex += hapticsFrameSize;
      }
 
+#ifdef USE_RICHTAP_HAPTICS
+     /* Dispatch haptics before pal_stream_write() so socket IPC & IC wake overlap audio DMA */
+     if (useRichtapHaptics_) {
+         if (config_.format == AUDIO_FORMAT_PCM_16_BIT) {
+             writeRichtapHaptics(hapticBuf.buffer, hapticsChannelCount, frameCount);
+         }
+         ret = pal_stream_write(pal_stream_handle_, &audioBuf);
+         return (ret < 0 ? ret : bytes);
+     }
+#endif
      // write audio data
      ret = pal_stream_write(pal_stream_handle_, &audioBuf);
      // write haptics data
@@ -3717,7 +3875,7 @@ ssize_t StreamOutPrimary::configurePalOutputStream() {
                     config_.sample_rate, flags_);
         }
 
-        if (usecase_ == USECASE_AUDIO_PLAYBACK_WITH_HAPTICS) {
+        if (usecase_ == USECASE_AUDIO_PLAYBACK_WITH_HAPTICS && pal_haptics_stream_handle) {
             ret = pal_stream_start(pal_haptics_stream_handle);
             if (ret) {
                 AHAL_ERR("failed to start haptics stream. ret=%zd", ret);
@@ -3907,7 +4065,12 @@ ssize_t StreamOutPrimary::write(const void *buffer, size_t bytes)
         if (ret >= 0) {
             ret = (ret * inputBitWidth) / outputBitWidth;
         }
-    } else if (usecase_ == USECASE_AUDIO_PLAYBACK_WITH_HAPTICS && pal_haptics_stream_handle) {
+    } else if (usecase_ == USECASE_AUDIO_PLAYBACK_WITH_HAPTICS &&
+               (pal_haptics_stream_handle
+#ifdef USE_RICHTAP_HAPTICS
+                || useRichtapHaptics_
+#endif
+               )) {
         ret = splitAndWriteAudioHapticsStream(buffer, bytes);
     } else {
         ret = pal_stream_write(pal_stream_handle_, &palBuffer);
@@ -4194,6 +4357,12 @@ StreamOutPrimary::StreamOutPrimary(
     hapticsDevice = NULL;
     hapticBuffer = NULL;
     hapticsBufSize = 0;
+#ifdef USE_RICHTAP_HAPTICS
+    hapticsSocketFd = -1;
+    useRichtapHaptics_ = false;
+    memset(hapticHistory_, 0, sizeof(hapticHistory_));
+    hapticQuantErr_ = 0;
+#endif
     writeAt.tv_sec = 0;
     writeAt.tv_nsec = 0;
     mBytesWritten = 0;
@@ -4399,15 +4568,18 @@ StreamOutPrimary::~StreamOutPrimary() {
         pal_stream_handle_ = nullptr;
     }
 
+#ifdef USE_RICHTAP_HAPTICS
+    closeHapticsSocket();
+#endif
     if (pal_haptics_stream_handle) {
         pal_stream_close(pal_haptics_stream_handle);
         pal_haptics_stream_handle = NULL;
-        if (hapticBuffer) {
-            free (hapticBuffer);
-            hapticBuffer = NULL;
-        }
-        hapticsBufSize = 0;
     }
+    if (hapticBuffer) {
+        free(hapticBuffer);
+        hapticBuffer = NULL;
+    }
+    hapticsBufSize = 0;
 
     if (convertBuffer)
         free(convertBuffer);

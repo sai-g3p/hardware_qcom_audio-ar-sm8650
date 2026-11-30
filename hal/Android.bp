@@ -83,6 +83,9 @@ target_board_platform_cc_library_shared {
     }) + select(soong_config_variable("ANDROID", "target_board_platform"), {
         any @ board_platform: ["-DSOUND_TRIGGER_PLATFORM_NAME=" + board_platform],
         default: ["-DSOUND_TRIGGER_PLATFORM_NAME=qcom"],
+    }) + select(soong_config_variable("qti_vibrator", "use_richtap_rtp"), {
+        true: ["-DUSE_RICHTAP_HAPTICS"],
+        default: [],
     }),
 
     cppflags: ["-fexceptions"],
